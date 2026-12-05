@@ -1,6 +1,6 @@
-# cake-bbox v0.3.0
+# cake-bbox v0.4.0
 
-A small CPU-only API with two jobs. It needs no GPU and no paid service.
+A small CPU-only API with three jobs. It needs no GPU and no paid service.
 
 - `POST /detect` finds every cake in an image and returns its bounding box
   (YOLO11n, COCO class "cake").
@@ -8,6 +8,11 @@ A small CPU-only API with two jobs. It needs no GPU and no paid service.
   (MobileSAM, ONNX). Genie.ph sends the boxes of every item (toppers, support
   elements, cake messages) and gets polygons back. Since 0.3.0 a box can ask
   for every part of its mask (`"parts": "all"`), for example the letters of a message.
+- `POST /icing-cutouts` (new in 0.4.0) cuts out the cake and its decorations
+  (SAM 2.1 hiera-small, int8 ONNX) for the "change icing color" picker. Genie.ph
+  (and later the C&M dashboard) sends Gemini's boxes for each cake tier, each
+  separate decoration and the board, and gets two masks back. It then keeps the
+  icing-colored pixels and recolors them in the shopper's browser.
 
 The Docker image has only onnxruntime, numpy and Pillow for the models. It has no PyTorch and no OpenCV.
 
@@ -56,6 +61,20 @@ The default is 1 thread (`SAM_THREADS=1`): the VPS has 2 cores and the web app n
 Weak points: flat edible prints on the cake top get a rough outline. A wrong
 box gives a wrong outline (the model outlines what is in the box).
 
+### /icing-cutouts (0.4.0: 30 random Genie.ph designs, Mac, 1 thread)
+
+| Test | Result |
+|---|---|
+| Same show/hide verdict as the C&M Node version (dashboard PR #275) | 30 of 30 |
+| Final icing mask vs the Node version | IoU mean 0.98 |
+| Time per photo (SAM 2.1 only, image already loaded) | mean 1.7 s, max 2.5 s |
+| Peak memory (whole Python process) | about 1.6–1.8 GB |
+
+On the C&M server the same model needed about 9 s per photo on the 2-vCPU VPS
+(1 thread) and peaked at 2.43 GB in its container. A tier guess may stick out of
+its box by 15% of what is inside (`ICING_MAX_OUTSIDE`, as in C&M). 20% rescued one
+borderline Genie.ph cake (15.1% out) but showed a wrong C&M cut-out that 15% hides.
+
 ## Deploy on Coolify
 
 1. Push this folder to a Git repo (GitHub), or upload it to the server.
@@ -66,9 +85,12 @@ box gives a wrong outline (the model outlines what is in the box).
 6. Click **Deploy**.
 7. Open `https://<your-domain>/health`. It must show `{"ok": true, "segment": true, ...}`.
 
-Server size: 1 vCPU is enough. Give the container 1 GB of memory: one
-`/segment` call needs about 600 MB more than the idle service. Only one photo
-is segmented at a time; other calls wait.
+Server size: 1 vCPU is enough. Give the container 3 GB of memory: one
+`/icing-cutouts` call needs about 1.6–1.8 GB more than the idle service (SAM 2.1
+loads on the first call), one `/segment` call about 600 MB. Only one photo is
+worked on at a time, by either model (one shared lock); other calls wait, so a
+`/segment` caller should allow for one SAM 2.1 photo (about 9 s on the VPS) ahead
+of it. Genie.ph waits up to 45 s.
 
 ## Environment variables
 
@@ -88,6 +110,11 @@ is segmented at a time; other calls wait.
 | `SEG_MAX_PARTS` | `24` | /segment, `parts: "all"`: most polygons per box. |
 | `SEG_PART_MIN_SHARE` | `0.004` | /segment, `parts: "all"`: smaller parts (share of the box) are dropped. |
 | `SEG_MAX_TOTAL_POINTS` | `160` | /segment, `parts: "all"`: most points over all polygons of a box. |
+| `ICING_THREADS` | `SAM_THREADS` | /icing-cutouts: CPU threads. |
+| `MAX_ICING_BOXES` | `12` | /icing-cutouts: most boxes in one call. |
+| `MAX_ICING_SIDE` | `4096` | /icing-cutouts: larger photos are refused (413). |
+| `ICING_MAX_OUTSIDE` | `0.15` | /icing-cutouts: how far a tier guess may stick out of its box (share of what is inside). |
+| `ICING_MAX_DECORATION_SHARE` | `0.85` | /icing-cutouts: a decoration cut-out covering more of the cake than this is ignored. |
 
 ## Call /detect
 
@@ -178,6 +205,38 @@ Answer:
   the box is missing, all zeros or upside down (`skipped: "bad box"`).
 - `width` and `height` are the size the service read (a big JPEG is read at a smaller scale).
 
+## Call /icing-cutouts
+
+```bash
+curl -s -X POST https://<your-domain>/icing-cutouts -H 'Content-Type: application/json' -H 'X-API-Key: ...' \
+  -d '{"url": "https://.../cake.webp", "boxes": [
+        {"kind": "cake", "box_2d": [380, 120, 900, 880]},
+        {"kind": "decoration", "box_2d": [120, 300, 420, 700]},
+        {"kind": "board", "box_2d": [860, 40, 990, 960]}]}'
+```
+
+Or send the photo itself (multipart `file` + `boxes` as JSON text), when you cut
+out a re-encoded copy: the masks then match that copy exactly.
+
+Boxes are `[ymin, xmin, ymax, xmax]` on 0–1000: one `cake` box per tier, up to
+12 boxes in all, at least one `cake`. The answer:
+
+```json
+{
+  "width": 1024, "height": 1024,
+  "cake_png": "<base64 PNG, 0 or 255: every tier's cut-out together>",
+  "labels_png": "<base64 PNG: 0 nothing, 1-254 which decoration, 255 the board>",
+  "skipped": 0,
+  "model": "sam2.1-hiera-small-int8-onnx",
+  "ms": 1830
+}
+```
+
+Both masks have the photo's own size. For each tier the biggest of SAM's three
+guesses that stays inside its box is kept; each decoration and the board gets
+SAM's best-scored guess, and one covering more than 85% of the cake (SAM cutting
+out the cake itself) is skipped (`skipped`).
+
 ## Run on your Mac (no Docker)
 
 ```bash
@@ -208,3 +267,6 @@ or buy an Ultralytics license. RF-DETR (Apache 2.0) is a free swap
 with the same COCO "cake" class. It was not tested here.
 
 MobileSAM (code and weights) uses the Apache 2.0 license.
+
+SAM 2.1 (Meta) and the ONNX export in sam2/ (onnx-community/sam2.1-hiera-small-ONNX,
+int8 files) use the Apache 2.0 license. The image build checks them against sam2/SHA256SUMS.

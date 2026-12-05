@@ -4,11 +4,16 @@ POST /detect   find cakes (YOLO11n, COCO class "cake")
                multipart field "file", or JSON {"url": "..."}
 POST /segment  item outlines for given boxes (MobileSAM, ONNX); parts "largest" or "all"
                multipart "file" + "boxes" (JSON text), or JSON {"url": "...", "boxes": [...]}
+POST /icing-cutouts  cake + decoration cut-outs for the icing color picker (SAM 2.1, ONNX)
+               JSON {"url": "...", "boxes": [{"kind": "cake"|"decoration"|"board", "box_2d": [...]}]},
+               or multipart "file" + "boxes" (JSON text)
 GET  /health
 """
+import base64
 import io
 import json
 import os
+import threading
 import time
 
 import numpy as np
@@ -18,7 +23,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from PIL import Image, ImageOps
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 
 MODEL_PATH = os.getenv("MODEL_PATH", "yolo11n.onnx")
 CONF = float(os.getenv("CONF", "0.25"))  # lower = find more cakes, more false boxes
@@ -44,6 +49,20 @@ if os.path.exists(SAM_ENCODER) and os.path.exists(SAM_DECODER):
     from segment import SIZE as SAM_SIZE, Segmenter
 
     segmenter = Segmenter(SAM_ENCODER, SAM_DECODER, threads=SAM_THREADS)
+
+# One photo at a time across both SAM models: MobileSAM needs ~600 MB per photo, SAM 2.1 ~1.5-2 GB.
+ML_LOCK = segmenter.lock if segmenter is not None else threading.Lock()
+ICING_ENCODER = os.getenv("ICING_ENCODER", "sam2/vision_encoder_int8.onnx")
+ICING_DECODER = os.getenv("ICING_DECODER", "sam2/prompt_encoder_mask_decoder_int8.onnx")
+ICING_THREADS = int(os.getenv("ICING_THREADS", str(SAM_THREADS)))
+MAX_ICING_BOXES = int(os.getenv("MAX_ICING_BOXES", "12"))
+MAX_ICING_SIDE = int(os.getenv("MAX_ICING_SIDE", "4096"))
+ICING_MODEL = "sam2.1-hiera-small-int8-onnx"
+icing = None
+if os.path.exists(ICING_ENCODER) and os.path.exists(ICING_DECODER):
+    from icing import KINDS as ICING_KINDS, IcingSam
+
+    icing = IcingSam(ICING_ENCODER, ICING_DECODER, threads=ICING_THREADS, lock=ML_LOCK)
 
 
 def letterbox(im: Image.Image):
@@ -113,7 +132,7 @@ def detect(im: Image.Image):
 @app.get("/health")
 def health():
     return {"ok": True, "version": VERSION, "model": os.path.basename(MODEL_PATH), "conf": CONF,
-            "segment": segmenter is not None}
+            "segment": segmenter is not None, "icing": icing is not None}
 
 
 def check_key(request: Request):
@@ -243,5 +262,85 @@ async def segment_endpoint(request: Request, file: UploadFile | None = File(None
         "width": im.width,
         "height": im.height,
         "model": SEG_MODEL,
+        "ms": round((time.perf_counter() - t) * 1000),
+    }
+
+
+def parse_icing_boxes(raw):
+    if not isinstance(raw, list) or not raw:
+        raise HTTPException(400, "send boxes: a list of {kind, box_2d: [ymin, xmin, ymax, xmax]} (0-1000)")
+    if len(raw) > MAX_ICING_BOXES:
+        raise HTTPException(400, f"too many boxes ({len(raw)}); the limit is {MAX_ICING_BOXES}")
+    boxes = []
+    for i, item in enumerate(raw):
+        if not isinstance(item, dict) or item.get("kind") not in ICING_KINDS:
+            raise HTTPException(400, f"box {i} needs kind cake, decoration or board")
+        b = item.get("box_2d")
+        if not valid_box(b):
+            raise HTTPException(400, f"box {i} has a bad box_2d")
+        boxes.append({"kind": item["kind"], "box_2d": [min(1000.0, max(0.0, float(v))) for v in b]})
+    if not any(b["kind"] == "cake" for b in boxes):
+        raise HTTPException(400, "send at least one cake box")
+    return boxes
+
+
+def png_b64(mask) -> str:
+    buf = io.BytesIO()
+    Image.fromarray(np.ascontiguousarray(mask, dtype=np.uint8)).save(buf, "PNG", optimize=True)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def load_full(im: Image.Image) -> Image.Image:
+    try:
+        im = ImageOps.exif_transpose(im).convert("RGB")
+    except Exception:
+        raise HTTPException(400, "not an image")
+    if max(im.size) > MAX_ICING_SIDE:
+        raise HTTPException(413, f"image is larger than {MAX_ICING_SIDE} px")
+    return im
+
+
+@app.post("/icing-cutouts")
+async def icing_cutouts_endpoint(request: Request, file: UploadFile | None = File(None), boxes: str | None = Form(None)):
+    """Cut the cake and its decorations out of the photo at its own size, for the icing color picker.
+
+    JSON {"url", "boxes"} (genie.ph: the stored photo), or multipart "file" + "boxes" (JSON text) when the
+    caller cut out a re-encoded copy (the C&M dashboard sends the exact JPEG it works on).
+    """
+    check_key(request)
+    if icing is None:
+        raise HTTPException(503, "icing models are not loaded")
+    t = time.perf_counter()
+    if file is not None:
+        if boxes is None:
+            raise HTTPException(400, "send boxes with the file")
+        try:
+            raw_boxes = json.loads(boxes)
+        except ValueError:
+            raise HTTPException(400, "boxes must be JSON")
+        parsed = parse_icing_boxes(raw_boxes)
+        data = await file.read()
+    else:
+        try:
+            body = await request.json()
+            url, raw_boxes = body["url"], body.get("boxes")
+        except Exception:
+            raise HTTPException(400, "send JSON {'url': ..., 'boxes': [...]}, or multipart 'file' + 'boxes'")
+        if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+            raise HTTPException(400, "url must be http(s)")
+        parsed = parse_icing_boxes(raw_boxes)
+        try:
+            data = await run_in_threadpool(fetch_url, url)
+        except requests.RequestException as e:
+            raise HTTPException(502, f"could not fetch the image: {type(e).__name__}")
+    im = await run_in_threadpool(load_full, open_image(data))
+    cake, labels, skipped = await run_in_threadpool(icing.cutouts, im, parsed)
+    return {
+        "width": im.width,
+        "height": im.height,
+        "cake_png": png_b64((cake * 255).astype("uint8")),
+        "labels_png": png_b64(labels),
+        "skipped": skipped,
+        "model": ICING_MODEL,
         "ms": round((time.perf_counter() - t) * 1000),
     }

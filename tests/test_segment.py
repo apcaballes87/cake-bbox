@@ -125,7 +125,7 @@ HEADERS = {"X-API-Key": "test-key"}
 @needs_models
 def test_health_reports_segment(client):
     body = client.get("/health").json()
-    assert body["ok"] and body["segment"] and body["version"] == "0.3.0"
+    assert body["ok"] and body["segment"] and body["version"] == "0.4.0" and body["icing"]
 
 
 @needs_models
@@ -142,7 +142,7 @@ def test_segment_outlines_the_disc(client):
                     data={"boxes": json.dumps(boxes)})
     assert r.status_code == 200, r.text
     body = r.json()
-    assert body["count"] == 1 and body["model"] == "mobilesam-onnx-v0.3.0"
+    assert body["count"] == 1 and body["model"] == "mobilesam-onnx-v0.4.0"
     out = body["outlines"][0]
     assert out["id"] == "disc:0" and out["empty"] is False
     assert 3 <= len(out["polygon"]) <= 60
