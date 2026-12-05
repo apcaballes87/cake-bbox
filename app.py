@@ -1,17 +1,24 @@
-"""Cake box detector API (YOLO11n, COCO class "cake", CPU only).
+"""Cake box detector and topper outline API (CPU only).
 
-POST /detect  (multipart field "file", or JSON {"url": "..."})
+POST /detect   find cakes (YOLO11n, COCO class "cake")
+               multipart field "file", or JSON {"url": "..."}
+POST /segment  topper outlines for given boxes (MobileSAM, ONNX)
+               multipart "file" + "boxes" (JSON text), or JSON {"url": "...", "boxes": [...]}
 GET  /health
 """
 import io
+import json
 import os
 import time
 
 import numpy as np
 import onnxruntime as ort
 import requests
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from PIL import Image, ImageOps
+
+VERSION = "0.2.0"
 
 MODEL_PATH = os.getenv("MODEL_PATH", "yolo11n.onnx")
 CONF = float(os.getenv("CONF", "0.25"))  # lower = find more cakes, more false boxes
@@ -25,7 +32,18 @@ opts = ort.SessionOptions()
 opts.intra_op_num_threads = int(os.getenv("THREADS", "0"))  # 0 = all cores
 sess = ort.InferenceSession(MODEL_PATH, opts, providers=["CPUExecutionProvider"])
 INPUT = sess.get_inputs()[0].name
-app = FastAPI(title="cake-bbox", version="0.1.0")
+app = FastAPI(title="cake-bbox", version=VERSION)
+
+SAM_ENCODER = os.getenv("SAM_ENCODER", "mobilesam_encoder_v0.2.0.onnx")
+SAM_DECODER = os.getenv("SAM_DECODER", "mobilesam_box_decoder_v0.2.0.onnx")
+SAM_THREADS = int(os.getenv("SAM_THREADS", "1"))
+MAX_BOXES = int(os.getenv("MAX_BOXES", "30"))
+SEG_MODEL = f"mobilesam-onnx-v{VERSION}"
+segmenter = None
+if os.path.exists(SAM_ENCODER) and os.path.exists(SAM_DECODER):
+    from segment import SIZE as SAM_SIZE, Segmenter
+
+    segmenter = Segmenter(SAM_ENCODER, SAM_DECODER, threads=SAM_THREADS)
 
 
 def letterbox(im: Image.Image):
@@ -94,13 +112,31 @@ def detect(im: Image.Image):
 
 @app.get("/health")
 def health():
-    return {"ok": True, "model": os.path.basename(MODEL_PATH), "conf": CONF}
+    return {"ok": True, "version": VERSION, "model": os.path.basename(MODEL_PATH), "conf": CONF,
+            "segment": segmenter is not None}
+
+
+def check_key(request: Request):
+    if API_KEY and request.headers.get("x-api-key") != API_KEY:
+        raise HTTPException(401, "bad api key")
+
+
+def fetch_url(url: str) -> bytes:
+    resp = requests.get(url, timeout=15)
+    resp.raise_for_status()
+    return resp.content
+
+
+def open_image(data: bytes) -> Image.Image:
+    try:
+        return Image.open(io.BytesIO(data))
+    except Exception:
+        raise HTTPException(400, "not an image")
 
 
 @app.post("/detect")
 async def detect_endpoint(request: Request, file: UploadFile | None = File(None)):
-    if API_KEY and request.headers.get("x-api-key") != API_KEY:
-        raise HTTPException(401, "bad api key")
+    check_key(request)
     if file is not None:
         data = await file.read()
     else:
@@ -108,13 +144,8 @@ async def detect_endpoint(request: Request, file: UploadFile | None = File(None)
             url = (await request.json())["url"]
         except Exception:
             raise HTTPException(400, "send a file (multipart 'file') or JSON {'url': ...}")
-        resp = requests.get(url, timeout=15)
-        resp.raise_for_status()
-        data = resp.content
-    try:
-        im = Image.open(io.BytesIO(data))
-    except Exception:
-        raise HTTPException(400, "not an image")
+        data = fetch_url(url)
+    im = open_image(data)
     t = time.perf_counter()
     cakes, W, H = detect(im)
     return {
@@ -123,5 +154,90 @@ async def detect_endpoint(request: Request, file: UploadFile | None = File(None)
         "width": W,
         "height": H,
         "needs_fallback": len(cakes) == 0,  # send to Gemini when true
+        "ms": round((time.perf_counter() - t) * 1000),
+    }
+
+
+def valid_box(b) -> bool:
+    """[ymin, xmin, ymax, xmax] on 0-1000, not all zeros, with size."""
+    if not isinstance(b, (list, tuple)) or len(b) != 4:
+        return False
+    if not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in b):
+        return False
+    return any(b) and b[2] > b[0] and b[3] > b[1]
+
+
+def parse_boxes(raw):
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            raise HTTPException(400, "boxes must be JSON")
+    if not isinstance(raw, list) or not raw:
+        raise HTTPException(400, "send boxes: a list of {id, box_2d: [ymin, xmin, ymax, xmax]} (0-1000)")
+    if len(raw) > MAX_BOXES:
+        raise HTTPException(400, f"too many boxes ({len(raw)}); the limit is {MAX_BOXES}")
+    boxes = []
+    for i, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise HTTPException(400, f"box {i} must be an object")
+        box_id = str(item.get("id", i))
+        b = item.get("box_2d")
+        if valid_box(b):
+            b = [min(1000.0, max(0.0, float(v))) for v in b]
+            ok = b[2] > b[0] and b[3] > b[1]
+        else:
+            ok = False
+        boxes.append({"id": box_id, "box_2d": b, "ok": ok})
+    return boxes
+
+
+def load_for_segment(im: Image.Image) -> Image.Image:
+    try:
+        if im.format == "JPEG":
+            im.draft("RGB", (SAM_SIZE, SAM_SIZE))  # decode big JPEGs at a smaller scale; boxes are relative
+        return ImageOps.exif_transpose(im).convert("RGB")
+    except Exception:
+        raise HTTPException(400, "not an image")
+
+
+@app.post("/segment")
+async def segment_endpoint(request: Request, file: UploadFile | None = File(None), boxes: str | None = Form(None)):
+    """Outline each box's object. Boxes are [ymin, xmin, ymax, xmax] on 0-1000 of the photo."""
+    check_key(request)
+    if segmenter is None:
+        raise HTTPException(503, "segment models are not loaded")
+    t = time.perf_counter()
+    if file is not None:
+        parsed = parse_boxes(boxes)
+        data = await file.read()
+    else:
+        try:
+            body = await request.json()
+            url, raw_boxes = body["url"], body.get("boxes")
+        except Exception:
+            raise HTTPException(400, "send multipart 'file' + 'boxes', or JSON {'url': ..., 'boxes': [...]}")
+        if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+            raise HTTPException(400, "url must be http(s)")
+        parsed = parse_boxes(raw_boxes)
+        try:
+            data = await run_in_threadpool(fetch_url, url)
+        except requests.RequestException as e:
+            raise HTTPException(502, f"could not fetch the image: {type(e).__name__}")
+    im = open_image(data)
+    im = await run_in_threadpool(load_for_segment, im)
+    good = [b for b in parsed if b["ok"]]
+    found = iter(await run_in_threadpool(segmenter.outlines, im, good)) if good else iter(())
+    outlines = [
+        next(found) if b["ok"]
+        else {"id": b["id"], "polygon": [], "area_share": 0.0, "score": 0.0, "empty": True, "skipped": "bad box"}
+        for b in parsed
+    ]
+    return {
+        "count": len(outlines),
+        "outlines": outlines,
+        "width": im.width,
+        "height": im.height,
+        "model": SEG_MODEL,
         "ms": round((time.perf_counter() - t) * 1000),
     }

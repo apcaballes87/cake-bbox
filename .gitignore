@@ -1,2 +1,4 @@
 __pycache__/
 *_boxes.jpg
+.pytest_cache/
+*.pt
