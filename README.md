@@ -1,11 +1,13 @@
-# cake-bbox v0.2.0
+# cake-bbox v0.3.0
 
 A small CPU-only API with two jobs. It needs no GPU and no paid service.
 
 - `POST /detect` finds every cake in an image and returns its bounding box
   (YOLO11n, COCO class "cake").
 - `POST /segment` (new in 0.2.0) outlines the object inside each box you send
-  (MobileSAM, ONNX). Genie.ph sends its topper boxes and gets one polygon per topper.
+  (MobileSAM, ONNX). Genie.ph sends the boxes of every item (toppers, support
+  elements, cake messages) and gets polygons back. Since 0.3.0 a box can ask
+  for every part of its mask (`"parts": "all"`), for example the letters of a message.
 
 The Docker image has only onnxruntime, numpy and Pillow for the models. It has no PyTorch and no OpenCV.
 
@@ -37,6 +39,18 @@ drawings or AI designs. When `needs_fallback` is true, send the image to Gemini.
 | Peak memory, Linux container (whole service) | about 650 MB (limit 1 GB, no OOM) |
 
 The time includes reading the image, the encoder, all boxes and the polygons.
+
+### /segment with every item (0.3.0: 20 uploads, 126 boxes, Mac, 2 threads)
+
+| Items | Boxes | Empty | Median fill | Parts per box |
+|---|---|---|---|---|
+| Toppers (`largest`) | 58 | 0 | 55% | 1 |
+| Support elements (`largest`, spread-out ones `all`) | 52 | 0 | 58% | median 1, max 5 |
+| Cake messages (`all`) | 16 | 0 | 57% | median 1, max 2 |
+
+Time per photo (about 6 boxes): median 552 ms, max 1.7 s on the Mac (peak memory about 900 MB).
+On the VPS (1 thread, image URL): median 2.1–2.2 s, max 3.1 s; peak memory 721 MB in a 1 GB container, no OOM.
+Script text is often one connected part; separate letters come back as separate polygons.
 The default is 1 thread (`SAM_THREADS=1`): the VPS has 2 cores and the web app needs one.
 
 Weak points: flat edible prints on the cake top get a rough outline. A wrong
@@ -71,6 +85,9 @@ is segmented at a time; other calls wait.
 | `SEG_MIN_SHARE` | `0.03` | /segment: a mask smaller than this share of its box is `empty`. |
 | `SEG_BOX_MARGIN` | `0.1` | /segment: the mask is cut to the box plus this share on each side. |
 | `SEG_DECODER_CHUNK` | `4` | /segment: boxes per decoder run (each box needs about 25 MB). |
+| `SEG_MAX_PARTS` | `24` | /segment, `parts: "all"`: most polygons per box. |
+| `SEG_PART_MIN_SHARE` | `0.004` | /segment, `parts: "all"`: smaller parts (share of the box) are dropped. |
+| `SEG_MAX_TOTAL_POINTS` | `160` | /segment, `parts: "all"`: most points over all polygons of a box. |
 
 ## Call /detect
 
@@ -111,6 +128,8 @@ Answer:
 
 Each box is `[ymin, xmin, ymax, xmax]` on a 0–1000 scale of the photo, with
 the origin at the top left (the Genie.ph `box_2d` format). Send at most 30 boxes.
+Add `"parts": "all"` to a box to get every part of its mask; the default
+`"largest"` gives only the biggest part.
 
 Send an image URL:
 
@@ -118,7 +137,7 @@ Send an image URL:
 curl -H "Content-Type: application/json" -H "X-API-Key: SECRET" \
   -d '{"url":"https://example.com/cake.jpg",
        "boxes":[{"id":"t1:0","box_2d":[253,309,360,508]},
-                {"id":"t1:1","box_2d":[453,691,567,888]}]}' \
+                {"id":"msg:0","box_2d":[453,691,567,888],"parts":"all"}]}' \
   https://<your-domain>/segment
 ```
 
@@ -136,19 +155,23 @@ Answer:
   "count": 2,
   "outlines": [
     {"id": "t1:0", "polygon": [[0.3121, 0.2544], [0.3388, 0.2531], ...],
+     "polygons": [[[0.3121, 0.2544], [0.3388, 0.2531], ...]],
      "area_share": 0.5412, "score": 0.9431, "empty": false},
-    {"id": "t1:1", "polygon": [], "area_share": 0.0, "score": 0.0,
+    {"id": "msg:0", "polygon": [], "polygons": [], "area_share": 0.0, "score": 0.0,
      "empty": true, "skipped": "bad box"}
   ],
   "width": 1024, "height": 1280,
-  "model": "mobilesam-onnx-v0.2.0",
+  "model": "mobilesam-onnx-v0.3.0",
   "ms": 431
 }
 ```
 
 - The outlines are in the same order as the boxes, with the same `id`.
-- `polygon` points are `[x, y]` as a fraction (0–1) of the photo's width and
-  height. It is the largest outer contour of the mask, simplified to at most 60 points.
+- `polygons` is a list of polygons, largest first. Points are `[x, y]` as a
+  fraction (0–1) of the photo's width and height. With `"largest"` there is one
+  polygon (the largest outer contour, at most 60 points); with `"all"` there is
+  one per part (at most 24 parts and 160 points in all).
+- `polygon` is the largest part (the 0.2.0 field, kept for old callers).
 - `area_share` is the mask area divided by the box area.
 - `score` is MobileSAM's own quality guess (0–1).
 - `empty: true` means no usable outline: the mask is under 3% of its box, or

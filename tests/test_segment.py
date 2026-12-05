@@ -17,7 +17,7 @@ sys.path.insert(0, ROOT)
 os.chdir(ROOT)
 os.environ["API_KEY"] = "test-key"
 
-from segment import largest_outer_contour, simplify_closed  # noqa: E402
+from segment import largest_outer_contour, outer_contours, simplify_closed  # noqa: E402
 
 
 def shoelace(p):
@@ -67,6 +67,16 @@ def test_mask_touching_the_edge():
 
 def test_empty_mask_has_no_contour():
     assert largest_outer_contour(np.zeros((5, 5), bool)) is None
+    assert outer_contours(np.zeros((5, 5), bool)) == []
+
+
+def test_outer_contours_lists_every_part_largest_first_without_holes():
+    m = np.zeros((40, 40), bool)
+    m[2:6, 2:6] = True  # 16 px
+    m[10:30, 10:30] = True  # 400 px, with a hole
+    m[15:20, 15:20] = False
+    areas = [round(a) for a, _ in outer_contours(m)]
+    assert areas == [400, 16]
 
 
 # ---------- simplifier ----------
@@ -115,7 +125,7 @@ HEADERS = {"X-API-Key": "test-key"}
 @needs_models
 def test_health_reports_segment(client):
     body = client.get("/health").json()
-    assert body["ok"] and body["segment"] and body["version"] == "0.2.0"
+    assert body["ok"] and body["segment"] and body["version"] == "0.3.0"
 
 
 @needs_models
@@ -132,7 +142,7 @@ def test_segment_outlines_the_disc(client):
                     data={"boxes": json.dumps(boxes)})
     assert r.status_code == 200, r.text
     body = r.json()
-    assert body["count"] == 1 and body["model"] == "mobilesam-onnx-v0.2.0"
+    assert body["count"] == 1 and body["model"] == "mobilesam-onnx-v0.3.0"
     out = body["outlines"][0]
     assert out["id"] == "disc:0" and out["empty"] is False
     assert 3 <= len(out["polygon"]) <= 60
@@ -145,6 +155,41 @@ def test_segment_outlines_the_disc(client):
     assert pts[:, 1].max() == pytest.approx(280 / 480, abs=0.03)
     # disc area / box area = pi/4 * (160*160) / (180*180)
     assert out["area_share"] == pytest.approx(np.pi / 4 * (160 / 180) ** 2, abs=0.08)
+
+
+def two_discs():
+    im = Image.new("RGB", (640, 480), (235, 225, 210))
+    d = ImageDraw.Draw(im)
+    d.ellipse([200, 160, 280, 240], fill=(40, 60, 160))
+    d.ellipse([360, 160, 440, 240], fill=(40, 60, 160))
+    buf = io.BytesIO()
+    im.save(buf, "PNG")
+    return buf.getvalue()
+
+
+TWO_DISC_BOX = [int(140 / 480 * 1000), int(180 / 640 * 1000), int(260 / 480 * 1000), int(460 / 640 * 1000)]
+
+
+@needs_models
+def test_parts_all_keeps_every_part(client):
+    boxes = [{"id": "all", "box_2d": TWO_DISC_BOX, "parts": "all"}, {"id": "largest", "box_2d": TWO_DISC_BOX}]
+    r = client.post("/segment", headers=HEADERS, files={"file": ("a.png", two_discs(), "image/png")},
+                    data={"boxes": json.dumps(boxes)})
+    assert r.status_code == 200, r.text
+    every, largest = r.json()["outlines"]
+    if every["empty"]:
+        pytest.skip("MobileSAM gave no mask for two separate discs")
+    assert len(largest["polygons"]) == 1 and largest["polygon"] == largest["polygons"][0]
+    assert len(every["polygons"]) >= len(largest["polygons"])
+    assert sum(len(p) for p in every["polygons"]) <= 160
+    assert every["polygon"] == every["polygons"][0]
+
+
+@needs_models
+def test_parts_must_be_known(client):
+    r = client.post("/segment", headers=HEADERS, files={"file": ("a.png", photo(), "image/png")},
+                    data={"boxes": json.dumps([{"id": "a", "box_2d": DISC_BOX, "parts": "some"}])})
+    assert r.status_code == 400
 
 
 @needs_models

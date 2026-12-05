@@ -1,8 +1,10 @@
-"""Topper outlines with MobileSAM (ONNX, CPU only, no PyTorch).
+"""Item outlines with MobileSAM (ONNX, CPU only, no PyTorch).
 
-The image encoder runs once per photo. One decoder call then gives a mask for
-every box. Each mask becomes one polygon: the largest outer contour, traced
-with numpy and simplified (Douglas-Peucker) to at most MAX_POINTS points.
+The image encoder runs once per photo. The decoder then gives a mask for
+every box. Each mask becomes polygons traced with numpy and simplified
+(Douglas-Peucker): by default only the largest outer contour (at most
+MAX_POINTS points); with parts="all" every outer contour that is big enough
+(text, where each letter is a part), at most MAX_TOTAL_POINTS points in all.
 """
 import os
 import threading
@@ -21,6 +23,9 @@ MAX_POINTS = int(os.getenv("SEG_MAX_POINTS", "60"))
 MIN_SHARE = float(os.getenv("SEG_MIN_SHARE", "0.03"))  # masks smaller than this share of the box are empty
 BOX_MARGIN = float(os.getenv("SEG_BOX_MARGIN", "0.1"))  # mask is cut to the box plus this share on each side
 DECODER_CHUNK = int(os.getenv("SEG_DECODER_CHUNK", "4"))  # boxes per decoder run; each box needs about 25 MB
+MAX_PARTS = int(os.getenv("SEG_MAX_PARTS", "24"))  # parts="all": most polygons per box
+PART_MIN_SHARE = float(os.getenv("SEG_PART_MIN_SHARE", "0.004"))  # parts="all": smaller parts (share of the box) are dropped
+MAX_TOTAL_POINTS = int(os.getenv("SEG_MAX_TOTAL_POINTS", "160"))  # parts="all": most points over all polygons of a box
 
 
 def _session(path: str, threads: int) -> ort.InferenceSession:
@@ -86,15 +91,28 @@ class Segmenter:
             box_area = max(1.0, (x2 - x1) * (y2 - y1))
             crop = lg[cy1:cy2, cx1:cx2] > 0
             share = float(crop.sum()) / box_area
-            res = {"id": bx["id"], "polygon": [], "area_share": round(share, 4), "score": round(float(score), 4)}
-            contour = largest_outer_contour(crop) if share >= MIN_SHARE else None
-            if contour is None or len(contour) < 3:
+            res = {"id": bx["id"], "polygon": [], "polygons": [], "area_share": round(share, 4), "score": round(float(score), 4)}
+            loops = outer_contours(crop) if share >= MIN_SHARE else []
+            if bx.get("parts") == "all":
+                min_area = max(4.0, PART_MIN_SHARE * box_area)
+                loops = [lp for lp in loops if lp[0] >= min_area][:MAX_PARTS]
+                budget = max(8, MAX_TOTAL_POINTS // max(1, len(loops)))
+                simplified = [simplify_closed(pts, min(MAX_POINTS, budget)) for _, pts in loops]
+            else:
+                simplified = [simplify_closed(loops[0][1], MAX_POINTS)] if loops else []
+            polygons = []
+            offset, scale = np.array([cx1, cy1], np.float64), np.array([nw, nh], np.float64)
+            for pts in simplified:
+                if len(pts) < 3:
+                    continue
+                norm = np.clip((pts + offset) / scale, 0, 1)
+                polygons.append([[round(float(px), 4), round(float(py), 4)] for px, py in norm])
+            if not polygons:
                 res["empty"] = True
                 results.append(res)
                 continue
-            pts = simplify_closed(contour, MAX_POINTS)
-            pts = (pts + np.array([cx1, cy1], np.float64)) / np.array([nw, nh], np.float64)
-            res["polygon"] = [[round(float(px), 4), round(float(py), 4)] for px, py in np.clip(pts, 0, 1)]
+            res["polygons"] = polygons
+            res["polygon"] = polygons[0]  # the largest part (the 0.2.0 field)
             res["empty"] = False
             results.append(res)
         return results
@@ -107,14 +125,20 @@ _DY = (0, 1, 0, -1)
 
 
 def largest_outer_contour(mask: np.ndarray):
-    """Pixel-edge contour of the largest outer boundary of a boolean mask, as (K, 2) float x, y corners.
+    """The largest outer contour of a boolean mask as (K, 2) float x, y corners, or None."""
+    loops = outer_contours(mask)
+    return loops[0][1] if loops else None
+
+
+def outer_contours(mask: np.ndarray):
+    """Pixel-edge outer boundaries of a boolean mask: [(area, (K, 2) float x, y corners)], largest first.
 
     Outer boundaries run clockwise and have a positive area; holes run the other
     way and have a negative area, so the largest positive loop is the outer
     contour with the largest area (diagonal pixels count as connected).
     """
     if not mask.any():
-        return None
+        return []
     m = np.pad(mask, 1).astype(bool)
     H, W = m.shape
     stride = W + 1  # vertex grid is (H + 1) x (W + 1)
@@ -131,7 +155,7 @@ def largest_outer_contour(mask: np.ndarray):
     add(~m[ys + 1, xs], xs + 1, ys + 1, 2)  # bottom side: west from (x+1, y+1)
     add(~m[ys, xs - 1], xs, ys + 1, 3)  # left side: north from (x, y+1)
 
-    best, best_area = None, 0.0
+    loops = []
     while edges:
         # start each loop at a plain corner, not at a saddle (two ways out)
         start = next((k for k, o in edges.items() if len(o) == 1), None)
@@ -160,11 +184,10 @@ def largest_outer_contour(mask: np.ndarray):
             continue
         p = np.asarray(pts, np.float64)
         area = 0.5 * float(np.sum(p[:, 0] * np.roll(p[:, 1], -1) - np.roll(p[:, 0], -1) * p[:, 1]))
-        if area > best_area:
-            best, best_area = p, area
-    if best is None:
-        return None
-    return best - 1.0  # undo the 1-pixel pad
+        if area > 0:  # outer boundary (holes run the other way)
+            loops.append((area, p - 1.0))  # undo the 1-pixel pad
+    loops.sort(key=lambda lp: -lp[0])
+    return loops
 
 
 def _dp(points: np.ndarray, eps: float) -> np.ndarray:

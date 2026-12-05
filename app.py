@@ -2,7 +2,7 @@
 
 POST /detect   find cakes (YOLO11n, COCO class "cake")
                multipart field "file", or JSON {"url": "..."}
-POST /segment  topper outlines for given boxes (MobileSAM, ONNX)
+POST /segment  item outlines for given boxes (MobileSAM, ONNX); parts "largest" or "all"
                multipart "file" + "boxes" (JSON text), or JSON {"url": "...", "boxes": [...]}
 GET  /health
 """
@@ -18,7 +18,7 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from PIL import Image, ImageOps
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 
 MODEL_PATH = os.getenv("MODEL_PATH", "yolo11n.onnx")
 CONF = float(os.getenv("CONF", "0.25"))  # lower = find more cakes, more false boxes
@@ -188,7 +188,10 @@ def parse_boxes(raw):
             ok = b[2] > b[0] and b[3] > b[1]
         else:
             ok = False
-        boxes.append({"id": box_id, "box_2d": b, "ok": ok})
+        parts = item.get("parts", "largest")
+        if parts not in ("largest", "all"):
+            raise HTTPException(400, f"box {i}: parts must be 'largest' or 'all'")
+        boxes.append({"id": box_id, "box_2d": b, "ok": ok, "parts": parts})
     return boxes
 
 
@@ -230,7 +233,8 @@ async def segment_endpoint(request: Request, file: UploadFile | None = File(None
     found = iter(await run_in_threadpool(segmenter.outlines, im, good)) if good else iter(())
     outlines = [
         next(found) if b["ok"]
-        else {"id": b["id"], "polygon": [], "area_share": 0.0, "score": 0.0, "empty": True, "skipped": "bad box"}
+        else {"id": b["id"], "polygon": [], "polygons": [], "area_share": 0.0, "score": 0.0, "empty": True,
+              "skipped": "bad box"}
         for b in parsed
     ]
     return {
